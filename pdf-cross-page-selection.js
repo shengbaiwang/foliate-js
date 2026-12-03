@@ -251,10 +251,11 @@ export class PDFCrossPageSelection {
         doc.addEventListener('pointerup', event => {
             if (this.#drag?.doc !== doc || event.pointerId !== this.#drag.id) return
             this.#update(event)
-            const crossed = this.#drag.crossed && this.#ranges?.length
+            if (!this.#drag) return
+            const samePage = this.#anchor && this.#anchor.doc === this.#focus?.doc
             this.#stopDrag()
-            if (!crossed) this.clear()
-            if (crossed && this.#ranges?.length)
+            if (!this.#ranges || samePage) this.clear({ native: false })
+            else
                 this.#view.dispatchEvent(new CustomEvent('pdf-selection', { detail: this.#ranges }))
         }, options)
         doc.addEventListener('pointercancel', () => this.clear(), options)
@@ -278,6 +279,10 @@ export class PDFCrossPageSelection {
     #scroll = time => {
         const drag = this.#drag
         if (!drag) return
+        if (!drag.handle && !drag.start.node.isConnected) {
+            this.clear({ native: true })
+            return
+        }
         const renderer = this.#view.renderer
         if (renderer.scrolled && drag.point) {
             const rect = renderer.getBoundingClientRect()
@@ -364,7 +369,12 @@ export class PDFCrossPageSelection {
     #update(event) {
         this.#rememberPoint(event)
         const drag = this.#drag
-        if (drag && !drag.captured) {
+        if (!drag.start.node.isConnected || !drag.target.isConnected) {
+            // A committed zoom replaces the OCR nodes while the iframe lives.
+            this.clear({ native: true })
+            return
+        }
+        if (event.type === 'pointermove' && !drag.captured) {
             const frame = drag.doc.defaultView?.frameElement?.getBoundingClientRect()
             const host = this.#view.renderer.getBoundingClientRect()
             const { x, y } = drag.point
@@ -539,7 +549,7 @@ export class PDFCrossPageSelection {
             return !!this.#ranges?.length
         } catch { return false }
     }
-    clear({ native = false } = {}) {
+    clear({ native = !!this.#ranges } = {}) {
         this.#revision++
         this.#keyBusy = false
         this.#stopDrag()
@@ -547,7 +557,7 @@ export class PDFCrossPageSelection {
         for (const { doc } of this.#view.renderer.getContents()) {
             if (!doc) continue
             setCrossPageSelection(doc, false)
-            if (native || this.#ranges) doc.getSelection()?.removeAllRanges()
+            if (native) doc.getSelection()?.removeAllRanges()
         }
         const selected = !!this.#ranges
         this.#ranges = null

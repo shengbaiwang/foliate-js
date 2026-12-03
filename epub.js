@@ -92,29 +92,35 @@ const childGetter = (doc, ns) => {
     }
 }
 
-// Zip entry names are raw, so a resolved href has to be fully decoded to match
-// one. `decodeURI()` can't do it: by spec it preserves the reserved set
-// (`; / ? : @ & = + $ , #`), leaving an entry named `a&b.html` unreachable
-// behind its manifest href `a%26b.html`. Decode as a component instead, keeping
-// only `/` and `#` encoded, which would otherwise turn into a path or fragment
-// separator. Malformed escapes (a bare `%` in a name) decode to themselves.
-const decodeURIPath = path => {
-    try {
-        return decodeURIComponent(path.replace(/%(2f|23)/gi, '%25$1'))
-    } catch {
-        return path
-    }
+// ZIP lookups use literal entry names. Navigation strings also carry a fragment,
+// so quote just their two ambiguous characters and split before unquoting.
+const quoteNavPath = path => path.replaceAll('%', '%25').replaceAll('#', '%23')
+const splitNavHref = href => {
+    if (!href) return []
+    const i = href.indexOf('#')
+    const path = (i < 0 ? href : href.slice(0, i))
+        .replace(/%(25|23)/gi, (_, code) => code === '25' ? '%' : '#')
+    return i < 0 ? [path] : [path, href.slice(i + 1)]
 }
 
-const resolveURL = (url, relativeTo) => {
+const decodeComponent = value => {
+    try { return decodeURIComponent(value) }
+    catch { return value }
+}
+
+const resolveURL = (url, baseEntry, navigation = false) => {
     try {
-        if (isExternal(relativeTo)) return new URL(url, relativeTo)
-        // the base needs to be a valid URL, so set a base URL and then remove it
-        const root = 'https://invalid.invalid/'
-        const obj = new URL(url, root + relativeTo)
-        obj.search = ''
-        return decodeURIPath(obj.href.replace(root, ''))
-    } catch(e) {
+        if (isExternal(url) || isExternal(baseEntry))
+            return new URL(url, isExternal(baseEntry) ? baseEntry : undefined).href
+        const root = 'https://invalid.invalid'
+        const base = baseEntry.split('/').map(encodeURIComponent).join('/')
+        const resolved = new URL(url, root + '/' + base)
+        if (resolved.origin !== root) return resolved.href
+        // An encoded slash inside a component cannot name a ZIP directory.
+        const path = resolved.pathname.slice(1).split('/')
+            .map(part => decodeComponent(part.replace(/%(2f)/gi, '%25$1'))).join('/')
+        return navigation ? quoteNavPath(path) + decodeComponent(resolved.hash) : path
+    } catch (e) {
         console.warn(e)
         return url
     }
@@ -388,7 +394,7 @@ const getMetadata = opf => {
 
 const parseNav = (doc, resolve = f => f) => {
     const { $, $$, $$$ } = childGetter(doc, NS.XHTML)
-    const resolveHref = href => href ? decodeURI(resolve(href)) : null
+    const resolveHref = href => href ? resolve(href) : null
     const parseLI = getType => $li => {
         const $a = $($li, 'a') ?? $($li, 'span')
         const $ol = $($li, 'ol')
@@ -419,7 +425,7 @@ const parseNav = (doc, resolve = f => f) => {
 
 const parseNCX = (doc, resolve = f => f) => {
     const { $, $$ } = childGetter(doc, NS.NCX)
-    const resolveHref = href => href ? decodeURI(resolve(href)) : null
+    const resolveHref = href => href ? resolve(href) : null
     const parseItem = el => {
         const $label = $(el, 'navLabel')
         const $content = $(el, 'content')
@@ -524,12 +530,12 @@ class MediaOverlay extends EventTarget {
     async #loadSMIL(item) {
         if (this.#lastMediaOverlayItem === item) return
         const doc = await this.loadXML(item.href)
-        const resolve = href => href ? resolveURL(href, item.href) : null
+        const resolve = (href, navigation) => href ? resolveURL(href, item.href, navigation) : null
         const { $, $$$ } = childGetter(doc, NS.SMIL)
         this.#audioIndex = -1
         this.#itemIndex = -1
         this.#entries = $$$(doc, 'par').reduce((arr, $par) => {
-            const text = resolve($($par, 'text')?.getAttribute('src'))
+            const text = resolve($($par, 'text')?.getAttribute('src'), true)
             const $audio = $($par, 'audio')
             if (!text || !$audio) return arr
             const src = resolve($audio.getAttribute('src'))
@@ -620,7 +626,7 @@ class MediaOverlay extends EventTarget {
         for (let i = 0; i < this.#entries.length; i++) {
             const { items } = this.#entries[i]
             for (let j = 0; j < items.length; j++) {
-                if (items[j].text.split('#')[0] === href && filter(items[j], j, items))
+                if (splitNavHref(items[j].text)[0] === href && filter(items[j], j, items))
                     return this.#play(i, j).catch(e => this.#error(e))
             }
         }
@@ -802,7 +808,7 @@ class Resources {
             .map(({ type, title, href }) => ({
                 label: title,
                 type: type.split(/\s/),
-                href: resolveHref(href),
+                href: resolveHref(href, true),
             }))
 
         this.cover = this.getItemByProperty('cover-image')
@@ -814,8 +820,8 @@ class Resources {
                 && item.mediaType.startsWith('image'))
             ?? this.manifest.find(item => item.href.includes('cover')
                 && item.mediaType.startsWith('image'))
-            ?? this.getItemByHref(this.guide
-                ?.find(ref => ref.type.includes('cover'))?.href)
+            ?? this.getItemByHref(splitNavHref(this.guide
+                ?.find(ref => ref.type.includes('cover'))?.href)[0])
             // last resort: first image in manifest
             ?? this.manifest.find(item => item.mediaType.startsWith('image'))
 
@@ -969,6 +975,8 @@ class Loader {
     }
     async loadHref(href, base, parents = []) {
         if (isExternal(href)) return href
+        // Fragment-only references (e.g. SVG paint servers) stay in this document.
+        if (!href || href.startsWith('#')) return href
         const path = resolveURL(href, base)
         let item = this.manifest.find(item => item.href === path)
         if (!item) {
@@ -977,7 +985,9 @@ class Loader {
                 return href
             }
         }
-        return this.loadItem(item, parents.concat(base))
+        const url = await this.loadItem(item, parents.concat(base))
+        const hash = href.indexOf('#')
+        return hash >= 0 && url ? url + href.slice(hash) : url
     }
     async loadReplaced(item, parents = []) {
         const { href, mediaType } = item
@@ -1179,7 +1189,7 @@ ${doc.querySelector('parsererror').innerText}`)
 
         this.resources = new Resources({
             opf,
-            resolveHref: url => resolveURL(url, opfPath),
+            resolveHref: (url, navigation) => resolveURL(url, opfPath, navigation),
         })
         this.#loader = new Loader({
             loadText: this.loadText,
@@ -1208,7 +1218,7 @@ ${doc.querySelector('parsererror').innerText}`)
                 linear,
                 spineProperties: properties,
                 pageSpread: getPageSpread(properties),
-                resolveHref: href => resolveURL(href, item.href),
+                resolveHref: href => resolveURL(href, item.href, true),
                 mediaOverlay: item.mediaOverlay
                     ? this.resources.getItemByID(item.mediaOverlay) : null,
             }
@@ -1216,7 +1226,7 @@ ${doc.querySelector('parsererror').innerText}`)
 
         const { navPath, ncxPath } = this.resources
         if (navPath) try {
-            const resolve = url => resolveURL(url, navPath)
+            const resolve = url => resolveURL(url, navPath, true)
             const nav = parseNav(await this.#loadXML(navPath), resolve)
             this.toc = nav.toc
             this.pageList = nav.pageList
@@ -1232,7 +1242,7 @@ ${doc.querySelector('parsererror').innerText}`)
         const hasNavigableHref = items => Array.isArray(items) && items.some(
             it => (it && (it.href || hasNavigableHref(it.subitems))))
         if (!hasNavigableHref(this.toc) && ncxPath) try {
-            const resolve = url => resolveURL(url, ncxPath)
+            const resolve = url => resolveURL(url, ncxPath, true)
             const ncx = parseNCX(await this.#loadXML(ncxPath), resolve)
             this.toc = ncx.toc
             this.pageList = ncx.pageList
@@ -1270,15 +1280,15 @@ ${doc.querySelector('parsererror').innerText}`)
         return this.resources.resolveCFI(cfi)
     }
     resolveHref(href) {
-        const [path, hash] = href.split('#')
-        const item = this.resources.getItemByHref(decodeURI(path))
+        const [path, hash] = splitNavHref(href)
+        const item = this.resources.getItemByHref(path)
         if (!item) return null
         const index = this.resources.spine.findIndex(({ idref }) => idref === item.id)
         const anchor = hash ? doc => getHTMLFragment(doc, hash) : () => 0
         return { index, anchor }
     }
     splitTOCHref(href) {
-        return href?.split('#') ?? []
+        return splitNavHref(href)
     }
     getTOCFragment(doc, id) {
         return doc.getElementById(id)

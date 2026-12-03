@@ -133,24 +133,25 @@ export class Overlayer {
         }
         return rects
     }
-    add(key, range, draw, options) {
+    add(key, range, draw, options, restore) {
         if (this.#map.has(key)) this.remove(key)
         if (typeof range === 'function') range = range(this.#svg.getRootNode())
         const rects = this.#getRects(range)
         const element = draw(rects, options)
         this.#svg.append(element)
-        this.#map.set(key, { range, draw, options, element, rects })
+        this.#map.set(key, { range, draw, options, element, rects, restore })
     }
     remove(key) {
         if (!this.#map.has(key)) return
         this.#svg.removeChild(this.#map.get(key).element)
         this.#map.delete(key)
     }
-    redraw() {
+    redraw(restoreRanges = false) {
         for (const obj of this.#map.values()) {
+            if (restoreRanges && obj.restore) obj.range = obj.restore()
             const { range, draw, options, element } = obj
             this.#svg.removeChild(element)
-            const rects = this.#getRects(range)
+            const rects = range ? this.#getRects(range) : []
             const el = draw(rects, options)
             this.#svg.append(el)
             obj.element = el

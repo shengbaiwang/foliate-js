@@ -55,6 +55,40 @@ export class TOCProgress {
     }
 }
 
+// Count Unicode code points in reading text. Whitespace, markup and embedded
+// graphics have no reading weight. The walker prunes excluded subtrees once.
+const readingLength = text => {
+    let count = 0
+    for (const char of text) if (/\S/u.test(char)) count++
+    return count
+}
+const excludedText = 'svg,script,style,template,head,[hidden],[aria-hidden="true"]'
+const readingWalker = doc => {
+    const root = doc.body ?? doc.documentElement
+    // TreeWalker applies its filter to descendants, never to its root.
+    const scope = !root || root.closest(excludedText) ? doc.createDocumentFragment() : root
+    return doc.createTreeWalker(scope, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, {
+        acceptNode: node => node.nodeType === 1 && node.matches(excludedText)
+            ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
+    })
+}
+
+export const measureReadingText = doc => {
+    const offsets = new Map()
+    const walker = readingWalker(doc)
+    let size = 0
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        if (node.nodeType === 3) size += readingLength(node.data)
+        else if (node.id || node.hasAttribute('name')) offsets.set(node, size)
+    }
+    return { size, offsets }
+}
+
+export const sectionReadingSize = section => {
+    const weight = section.readingSize ?? section.size
+    return section.linear !== 'no' && Number.isFinite(weight) && weight > 0 ? weight : 0
+}
+
 export class PageProgress {
     #book
     #cache = new Map()
@@ -73,13 +107,13 @@ export class PageProgress {
         if (!section?.createDocument) return null
 
         const doc = await section.createDocument()
-        const root = doc.body ?? doc.documentElement
-        const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+        const walker = readingWalker(doc)
         const nodes = []
         const offsets = []
         let total = 0
         for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-            const len = node.nodeValue?.length ?? 0
+            if (node.nodeType !== 3) continue
+            const len = readingLength(node.data)
             nodes.push(node)
             offsets.push(total)
             total += len
@@ -126,7 +160,7 @@ export class PageProgress {
         // fast path: startContainer is a text node in the index
         if (container.nodeType === Node.TEXT_NODE) {
             const i = this.#bsearchNode(container, nodes)
-            if (i >= 0) return offsets[i] + range.startOffset
+            if (i >= 0) return offsets[i] + readingLength(container.data.slice(0, range.startOffset))
         }
         // element container: collapse to start and binary search
         const collapsed = range.cloneRange()
@@ -168,30 +202,41 @@ export class PageProgress {
 
 export class SectionProgress {
     constructor(sections, sizePerLoc, sizePerTimeUnit) {
-        this.sizes = sections.map(s => s.linear != 'no' && s.size > 0 ? s.size : 0)
+        this.sizes = sections.map(sectionReadingSize)
         this.sizePerLoc = sizePerLoc
         this.sizePerTimeUnit = sizePerTimeUnit
         this.sizeTotal = this.sizes.reduce((a, b) => a + b, 0)
-        this.sectionFractions = this.#getSectionFractions()
+        let offset = 0
+        this.offsets = this.sizes.map(size => {
+            const start = offset
+            offset += size
+            return start
+        })
+        // An image-only book has no reading characters. Keep its navigation
+        // slider usable without inventing text locations or reading time.
+        const weights = this.sizeTotal ? this.sizes : sections.map(s => s.linear === 'no' ? 0 : 1)
+        this.sectionFractions = this.#getSectionFractions(weights)
     }
-    #getSectionFractions() {
-        const { sizeTotal } = this
+    #getSectionFractions(weights) {
+        const total = weights.reduce((a, b) => a + b, 0)
         const results = [0]
         let sum = 0
-        for (const size of this.sizes) results.push((sum += size) / sizeTotal)
+        for (const weight of weights) results.push(total ? (sum += weight) / total : 0)
         return results
     }
     // get progress given index of and fractions within a section
     getProgress(index, fractionInSection, pageFraction = 0) {
         const { sizes, sizePerLoc, sizePerTimeUnit, sizeTotal } = this
         const sizeInSection = sizes[index] ?? 0
-        const sizeBefore = sizes.slice(0, index).reduce((a, b) => a + b, 0)
+        const sizeBefore = this.offsets[index] ?? 0
         const size = sizeBefore + fractionInSection * sizeInSection
         const nextSize = size + pageFraction * sizeInSection
         const remainingTotal = sizeTotal - size
         const remainingSection = (1 - fractionInSection) * sizeInSection
+        const start = this.sectionFractions[index] ?? 0
+        const extent = (this.sectionFractions[index + 1] ?? start) - start
         return {
-            fraction: nextSize / sizeTotal,
+            fraction: Math.min(1, start + extent * (fractionInSection + pageFraction)),
             section: {
                 current: index,
                 total: sizes.length,
@@ -212,13 +257,10 @@ export class SectionProgress {
     getSection(fraction) {
         if (fraction <= 0) return [0, 0]
         if (fraction >= 1) return [this.sizes.length - 1, 1]
-        fraction = fraction + Number.EPSILON
-        const { sizeTotal } = this
-        let index = this.sectionFractions.findIndex(x => x > fraction) - 1
+        const index = this.sectionFractions.findIndex(x => x > fraction) - 1
         if (index < 0) return [0, 0]
-        while (!this.sizes[index]) index++
         const fractionInSection = (fraction - this.sectionFractions[index])
-            / (this.sizes[index] / sizeTotal)
+            / (this.sectionFractions[index + 1] - this.sectionFractions[index])
         return [index, fractionInSection]
     }
 }

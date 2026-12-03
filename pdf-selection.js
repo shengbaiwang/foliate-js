@@ -15,7 +15,7 @@ export const setCrossPageSelection = (doc, active) => {
 export const getPDFSelectionCaret = (doc, x, y) => {
     if (!doc.defaultView) return null
     const hit = hitTests.get(doc)?.(x, y)
-    if (hit) return hit
+    if (hit?.node.isConnected) return hit
     const position = doc.caretPositionFromPoint?.(x, y)
     const range = position ? null : doc.caretRangeFromPoint?.(x, y)
     const node = position?.offsetNode ?? range?.startContainer
@@ -44,7 +44,7 @@ export const setupOCRSelection = container => {
 
     const targetSpan = event => event.target?.closest?.('span')
     const supported = span => {
-        if (!doc.defaultView || !span || !reading.contains(span)) return false
+        if (!doc.defaultView || !span?.isConnected || !reading.contains(span)) return false
         // The reader intentionally disables selection during instant annotation.
         const style = win.getComputedStyle(span)
         return style.userSelect !== 'none' && style.webkitUserSelect !== 'none'

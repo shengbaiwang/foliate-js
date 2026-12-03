@@ -264,6 +264,7 @@ export class View extends HTMLElement {
     #root = this.attachShadow({ mode: 'open' })
     #pdfSelection = null
     #sectionProgress
+    #sectionPosition
     #navigator = new NavigationController()
     #observed
     #moving = false
@@ -276,6 +277,7 @@ export class View extends HTMLElement {
     #cfiProgress
     #searchResults = new Map()
     #activeSearchCFI = null
+    #documentOverlays = new WeakMap()
     #cursorAutohider = new CursorAutohider(this, () =>
         this.hasAttribute('autohide-cursor'))
     isFixedLayout = false
@@ -343,7 +345,7 @@ export class View extends HTMLElement {
         renderer.addEventListener('load', e => { if (current()) this.#onLoad(e.detail) })
         renderer.addEventListener('relocate', e => { if (current()) this.#onRelocate(e.detail) })
         renderer.addEventListener('create-overlayer', e => {
-            if (current()) e.detail.attach(this.#createOverlayer(e.detail))
+            if (current()) this.#createOverlayer(e.detail)
         })
         renderer.open(book)
         this.#root.append(renderer)
@@ -391,6 +393,7 @@ export class View extends HTMLElement {
         this.#releaseChapterIndex = null
         const renderer = this.renderer
         this.renderer = null
+        this.#documentOverlays = new WeakMap()
         renderer?.destroy()
         renderer?.remove()
         this.#sectionProgress = null
@@ -413,6 +416,9 @@ export class View extends HTMLElement {
     async updateTOC(toc, signal) {
         const book = this.book
         if (!book || signal?.aborted || !this.#sectionProgress) return
+        this.#sectionProgress = new SectionProgress(book.sections, 1500, 1600)
+        if (this.#observed && this.#sectionPosition)
+            Object.assign(this.#observed, this.#sectionProgress.getProgress(...this.#sectionPosition))
         publishChapterIndex(book, toc, this.renderer.getContents())
         if (this.#observed && !this.#moving) this.#publishLocation(this.#observed, 'outline')
     }
@@ -426,6 +432,7 @@ export class View extends HTMLElement {
     }
     #onRelocate({ reason, range, index, fraction, size }) {
         if (!this.book?.sections[index] || !this.#sectionProgress) return
+        this.#sectionPosition = [index, fraction, size]
         const progress = this.#sectionProgress.getProgress(index, fraction, size)
         const pageItem = this.#pageProgress?.getProgress(index, range)
         const cfi = this.getCFI(index, range)
@@ -464,6 +471,9 @@ export class View extends HTMLElement {
         if (book.getPDFAnnotationRects) doc.addEventListener('pdf-text-ready', prepare)
         for (const type of ['wheel', 'touchmove'])
             doc.addEventListener(type, this.#onReadingGesture, { passive: true })
+        doc.addEventListener('warichu-layout', () => {
+            if (this.renderer === renderer) this.#getOverlayer(index)?.overlayer.redraw(true)
+        })
         this.#pdfSelection?.attach(doc, index)
         // set language and dir if not already set
         doc.documentElement.lang ||= this.language.canonical ?? ''
@@ -508,61 +518,44 @@ export class View extends HTMLElement {
     }
     async addAnnotation(annotation, remove) {
         const { value } = annotation
-        if (isSearchValue(value)) {
-            const active = value.startsWith(SEARCH_ACTIVE_PREFIX)
-            const cfi = value.replace(active ? SEARCH_ACTIVE_PREFIX : SEARCH_PREFIX, '')
-            const { index, anchor } = await this.resolveNavigation(cfi)
-            const obj = this.#getOverlayer(index)
-            if (obj) {
-                const { overlayer, doc } = obj
-                if (remove) {
-                    overlayer.remove(value)
-                    return
-                }
-                const range = doc ? anchor(doc) : anchor
-                if (range) overlayer.add(value, range, drawSearchMatch(active))
-            }
-            return
-        } else if (value.startsWith(NOTE_PREFIX)) {
-            const cfi = value.replace(NOTE_PREFIX, '')
-            const { index, anchor } = await this.resolveNavigation(cfi)
-            const obj = this.#getOverlayer(index)
-            if (obj) {
-                const { overlayer, doc } = obj
-                if (remove) {
-                    overlayer.remove(value)
-                    return
-                }
-                const range = doc ? anchor(doc) : anchor
-                if (range) {
-                    const draw = (func, opts) => overlayer.add(value, range, func, opts)
-                    this.#emit('draw-annotation', { draw, annotation, doc, range })
-                }
-            }
-            return
-        }
-        const targets = annotation.pdfRanges ?? [value]
-        if (annotation.pdfRanges !== undefined && (!Array.isArray(targets)
+        const renderer = this.renderer
+        if (!renderer) return
+        const search = isSearchValue(value)
+        const active = search && value.startsWith(SEARCH_ACTIVE_PREFIX)
+        const note = value.startsWith(NOTE_PREFIX)
+        const cfi = search ? value.slice((active ? SEARCH_ACTIVE_PREFIX : SEARCH_PREFIX).length)
+            : note ? value.slice(NOTE_PREFIX.length) : value
+        const pdfRanges = search || note ? undefined : annotation.pdfRanges
+        const targets = pdfRanges ?? [cfi]
+        if (pdfRanges !== undefined && (!Array.isArray(targets)
             || targets.length < 2 || targets.length > 24 || targets[0] !== value
             || targets.some(x => typeof x !== 'string' || !CFI.isCFI.test(x))))
             throw new Error('pdf_annotation_unresolved')
         let firstIndex
         for (const target of targets) {
-            const { index, anchor } = await this.resolveNavigation(target)
+            const navigation = this.resolveNavigation(target)
+            // CFI resolution is synchronous. Other book adapters may resolve
+            // links asynchronously and the reader can close during that wait.
+            const resolved = navigation?.then ? await navigation : navigation
+            if (this.renderer !== renderer) return
+            const { index, anchor } = resolved
             firstIndex ??= index
             const obj = this.#getOverlayer(index)
-            if (obj) {
-                const { overlayer, doc } = obj
-                overlayer.remove(value)
-                if (!remove) {
-                    const range = doc ? anchor(doc) : anchor
-                    if (range) {
-                        const draw = (func, opts) => overlayer.add(value, range, func, opts)
-                        this.#emit('draw-annotation', { draw, annotation, doc, range })
-                    }
-                }
+            if (!obj) continue
+            const { overlayer, doc } = obj
+            if (remove || (!search && !note)) overlayer.remove(value)
+            if (remove) continue
+            const warichu = doc && !search && doc.querySelector('.warichu-pending,.warichu-head')
+            const restore = warichu ? () => CFI.recoverWarichuRange(doc, cfi, annotation.text, anchor(doc)) : null
+            const range = restore ? restore() : doc ? anchor(doc) : anchor
+            if (!range) continue
+            if (search) overlayer.add(value, range, drawSearchMatch(active))
+            else {
+                const draw = (func, opts) => overlayer.add(value, range, func, opts, restore)
+                this.#emit('draw-annotation', { draw, annotation, doc, range })
             }
         }
+        if (search || note || this.renderer !== renderer) return
         const label = getChapterIndex(this.book)
             .locate(locatorForCFI(this.book, targets[0], firstIndex)).node?.item.label ?? ''
         return { index: firstIndex, label }
@@ -574,10 +567,12 @@ export class View extends HTMLElement {
         return this.renderer.getContents()
             .find(x => x.index === index && x.overlayer)
     }
-    #createOverlayer({ doc, index }) {
-        const overlayer = new Overlayer(doc)
+    #listenForAnnotationHits(doc, index) {
+        // A PDF zoom can replace the overlay without replacing its document.
+        // Hit-test only the current layer, including after a reader closes.
+        const hit = event => this.#documentOverlays.get(doc)?.hitTest(event) ?? []
         doc.addEventListener('click', e => {
-            const [value, range, rect] = overlayer.hitTest(e)
+            const [value, range, rect] = hit(e)
             if (value && !isSearchValue(value)) {
                 this.#emit('show-annotation', { value, index, range, rect })
             }
@@ -592,21 +587,25 @@ export class View extends HTMLElement {
             const now = performance.now()
             if (now - lastHitTestTime < THROTTLE_MS) return
             lastHitTestTime = now
-            const [value] = overlayer.hitTest(e)
+            const [value] = hit(e)
             if (value && !isSearchValue(value)) {
                 doc.body.style.cursor = 'pointer'
             } else {
                 doc.body.style.cursor = ''
             }
         })
-
+    }
+    #createOverlayer({ doc, index, attach }) {
+        const overlayer = new Overlayer(doc)
+        attach(overlayer)
+        if (!this.#documentOverlays.has(doc)) this.#listenForAnnotationHits(doc, index)
+        this.#documentOverlays.set(doc, overlayer)
         const list = this.#searchResults.get(index)
         if (list) for (const item of list) this.addAnnotation(item)
         if (this.#activeSearchCFI)
             this.addAnnotation({ value: SEARCH_ACTIVE_PREFIX + this.#activeSearchCFI })
 
-        this.#emit('create-overlay', { index })
-        return overlayer
+        this.#emit('create-overlay', { doc, index })
     }
     async showAnnotation(annotation) {
         const { value } = annotation

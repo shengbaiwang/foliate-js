@@ -333,6 +333,46 @@ export const toRange = (doc, parts, filter) => {
     }
 }
 
+// Old warichu layout expanded a note into direct siblings. Only search the
+// structurally addressed paragraph, and only accept a unique exact excerpt.
+export const recoverWarichuRange = (doc, cfi, quote, resolved) => {
+    if (!quote || resolved?.toString() === quote) return resolved
+    const path = collapse(parse(cfi)).at(-1)
+    let parent = doc.documentElement
+    for (const part of path) {
+        if (!parent?.children) break
+        if (Array.from(parent.children).some(el =>
+            el.matches('.warichu-head, .warichu-pending'))) {
+            // Glossa's saved excerpt may omit ruby readings and insert newlines
+            // between blocks. A valid source CFI still identifies the range.
+            if (resolved) {
+                const content = resolved.cloneContents()
+                for (const ruby of content.querySelectorAll('rt')) ruby.remove()
+                if (content.textContent.replace(/\s+/gu, '') === quote.replace(/\s+/gu, ''))
+                    return resolved
+            }
+            const text = parent.textContent
+            const start = text.indexOf(quote)
+            if (start < 0 || text.indexOf(quote, start + 1) >= 0) return null
+            const range = doc.createRange()
+            const walker = doc.createTreeWalker(parent, NodeFilter.SHOW_TEXT)
+            let offset = 0
+            for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+                const next = offset + node.length
+                if (start >= offset && start < next) range.setStart(node, start - offset)
+                if (start + quote.length <= next) {
+                    range.setEnd(node, start + quote.length - offset)
+                    return range
+                }
+                offset = next
+            }
+            return null
+        }
+        parent = indexChildNodes(parent)[part.index]
+    }
+    return resolved
+}
+
 // faster way of getting CFIs for sorted elements in a single parent
 export const fromElements = elements => {
     const results = []

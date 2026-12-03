@@ -389,21 +389,43 @@ const render = async (page, doc, zoom, pageColors, ocr, onCommit) => {
 
 const chapterViewports = new WeakMap()
 
-const renderPage = async (page, getImageBlob, ocr = null, prepareOCR, labels) => {
-    const viewport = page.getViewport({ scale: 1 })
-    if (getImageBlob) {
-        const canvas = document.createElement('canvas')
-        canvas.height = viewport.height
-        canvas.width = viewport.width
-        const canvasContext = canvas.getContext('2d')
-        await page.render({ canvasContext, viewport }).promise
-        return new Promise(resolve => canvas.toBlob(blob => {
-            // Release canvas bitmap memory after extracting the blob
-            canvas.width = 0
-            canvas.height = 0
-            resolve(blob)
-        }))
+const renderBitmap = async (page, width, region, signal, thumbnail, withRanges) => {
+    signal?.throwIfAborted()
+    const base = page.getViewport({ scale: 1 })
+    const r = region ?? { x: 0, y: 0, width: 1, height: 1 }
+    const scale = Math.min(width / (base.width * r.width),
+        thumbnail ? width * 2 / base.height : Infinity,
+        Math.sqrt(4_000_000 / (base.width * base.height * r.width * r.height)))
+    const viewport = page.getViewport({ scale })
+    const w = Math.max(1, Math.ceil(viewport.width * r.width))
+    const h = Math.max(1, Math.ceil(viewport.height * r.height))
+    const offscreen = thumbnail && typeof OffscreenCanvas !== 'undefined'
+        && typeof OffscreenCanvas.prototype.convertToBlob === 'function'
+    const canvas = offscreen ? new OffscreenCanvas(w, h) : document.createElement('canvas')
+    canvas.width = w
+    canvas.height = h
+    const task = page.render({ canvasContext: canvas.getContext('2d'), viewport,
+        transform: [1, 0, 0, 1, -r.x * viewport.width, -r.y * viewport.height],
+        background: '#ffffff' })
+    const cancel = () => task.cancel()
+    signal?.addEventListener('abort', cancel, { once: true })
+    try {
+        await withRanges(task.promise)
+        signal?.throwIfAborted()
+        const type = thumbnail ? 'image/jpeg' : 'image/png'
+        const blob = offscreen ? await canvas.convertToBlob({ type, quality: 0.82 })
+            : await new Promise(resolve => canvas.toBlob(resolve, type, 0.82))
+        signal?.throwIfAborted()
+        if (!blob) throw new Error('pdf_image_failed')
+        return blob
+    } finally {
+        signal?.removeEventListener('abort', cancel)
+        canvas.width = canvas.height = 0
     }
+}
+
+const renderPage = async (page, ocr = null, prepareOCR, labels) => {
+    const viewport = page.getViewport({ scale: 1 })
     // https://github.com/mozilla/pdf.js/blob/642b9a5ae67ef642b9a8808fd9efd447e8c350e2/web/text_layer_builder.css
     if (textLayerBuilderCSS == null) {
         textLayerBuilderCSS = await fetchText(pdfjsPath('text_layer_builder.css'))
@@ -763,11 +785,12 @@ export const createPDFRangeProbe = () => {
  *   loadOCR?: (index: number) => Promise<object | null>,
  *   recognizeOCR?: (index: number, current: () => boolean) => Promise<object | null>,
  *   disposeOCR?: () => unknown,
+ *   nativeThumbnail?: (index: number, width: number, signal?: AbortSignal) => Promise<Blob>,
  *   ocrLabels?: { loading: string, failed: string },
  *   importOnly?: boolean,
  * }} [options]
  */
-export const makePDF = async (file, { loadOCR, recognizeOCR, disposeOCR, ocrLabels, importOnly = false } = {}) => {
+export const makePDF = async (file, { loadOCR, recognizeOCR, disposeOCR, ocrLabels, nativeThumbnail, importOnly = false } = {}) => {
     const { pdf, withRanges, openPart, destroy, stop } = await openRangeDocument(file)
 
     // Get viewport dimensions from first page for fixed-layout rendering
@@ -796,14 +819,33 @@ export const makePDF = async (file, { loadOCR, recognizeOCR, disposeOCR, ocrLabe
     const calibreSeries = parseCalibreSeriesFromXMP(metadata?.getRaw?.())
     if (calibreSeries) book.metadata.belongsTo = { series: calibreSeries }
 
+    const thumbnailLifetime = new AbortController()
+    const thumbnail = async (index, width, signal = thumbnailLifetime.signal) => {
+        signal?.throwIfAborted()
+        if (!Number.isInteger(index) || index < 0 || index >= pdf.numPages
+            || !Number.isInteger(width) || width < 1 || width > 1200)
+            throw new Error('invalid_pdf_thumbnail')
+        if (nativeThumbnail) {
+            try { return await nativeThumbnail(index, width, signal) }
+            catch (error) {
+                signal?.throwIfAborted()
+                if (String(error).includes('pdf_source_changed')) throw error
+            }
+        }
+        const page = index === 0 ? firstPage : await withRanges(pdf.getPage(index + 1))
+        return renderBitmap(page, width, undefined, signal, true, withRanges)
+    }
+    book.getPDFThumbnail = thumbnail
+    book.getCover = () => thumbnail(0, Math.min(1200, Math.max(1, Math.ceil(firstViewport.width))))
+
     // Import validates the actual parser, first page and metadata, but does not
     // need navigation destinations or per-page reading objects. The reader and
     // contents task open their own full document after the durable import.
     if (importOnly) {
         book.toc = []
         book.sections = []
-        book.getCover = () => withRanges(renderPage(firstPage, true))
         book.destroy = () => {
+            thumbnailLifetime.abort()
             disposeOCR?.()
             return destroy()
         }
@@ -884,7 +926,7 @@ export const makePDF = async (file, { loadOCR, recognizeOCR, disposeOCR, ocrLabe
                 cache.set(i, cached)
                 return cached
             }
-            const url = await renderPage(await getPage(i), false, await loadOCR?.(i),
+            const url = await renderPage(await getPage(i), await loadOCR?.(i),
                 recognizeOCR && (current => recognizeOCR(i, current)), ocrLabels)
             cache.set(i, url)
 
@@ -913,29 +955,7 @@ export const makePDF = async (file, { loadOCR, recognizeOCR, disposeOCR, ocrLabe
             || r.x < 0 || r.y < 0 || r.width <= 0 || r.height <= 0
             || r.x + r.width > 1.001 || r.y + r.height > 1.001)
             throw new Error('invalid_pdf_region')
-        const page = await getPage(index)
-        signal?.throwIfAborted()
-        const base = page.getViewport({ scale: 1 })
-        const scale = Math.min(width / (base.width * r.width),
-            Math.sqrt(4_000_000 / (base.width * base.height * r.width * r.height)))
-        const viewport = page.getViewport({ scale })
-        const canvas = document.createElement('canvas')
-        canvas.width = Math.max(1, Math.ceil(viewport.width * r.width))
-        canvas.height = Math.max(1, Math.ceil(viewport.height * r.height))
-        const task = page.render({ canvasContext: canvas.getContext('2d'), viewport,
-                transform: [1, 0, 0, 1, -r.x * viewport.width, -r.y * viewport.height],
-                background: '#ffffff' })
-        const cancel = () => task.cancel()
-        signal?.addEventListener('abort', cancel, { once: true })
-        try {
-            await withRanges(task.promise)
-            signal?.throwIfAborted()
-            return await new Promise((resolve, reject) => canvas.toBlob(
-                blob => blob ? resolve(blob) : reject(new Error('pdf_image_failed')), 'image/png'))
-        } finally {
-            signal?.removeEventListener('abort', cancel)
-            canvas.width = canvas.height = 0
-        }
+        return renderBitmap(await getPage(index), width, r, signal, false, withRanges)
     }
     book.getPDFText = async index => {
         const content = await withRanges(readTextContent(await getPage(index)))
@@ -1019,7 +1039,7 @@ export const makePDF = async (file, { loadOCR, recognizeOCR, disposeOCR, ocrLabe
         const viewport = page.getViewport({ scale: 1 })
         const frame = document.createElement('iframe')
         frame.style.cssText = `position:fixed;left:-100000px;top:0;width:${viewport.width}px;height:${viewport.height}px;visibility:hidden;border:0`
-        const entry = await renderPage(page, false, await loadOCR?.(index))
+        const entry = await renderPage(page, await loadOCR?.(index))
         let timer
         try {
             await new Promise((resolve, reject) => {
@@ -1100,8 +1120,8 @@ export const makePDF = async (file, { loadOCR, recognizeOCR, disposeOCR, ocrLabe
         }
         return hits[0]
     }
-    book.getCover = async () => renderPage(await pdf.getPage(1), true)
     book.destroy = () => {
+        thumbnailLifetime.abort()
         stop()
         disposeOCR?.()
         // Clean up all cached canvases and revoke blob URLs
